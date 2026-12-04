@@ -64,21 +64,52 @@ describe("progress", () => {
     assert.strictEqual(room.state.players.get(guest.sessionId)?.signedIn, false);
   });
 
-  it("lets only a brand new account adopt its browser rewards, once", async () => {
-    const fake = fakePlayers([{ _id: "old", cash: 1, version: 1, updatedAt: new Date() }]);
+  it("saves a guest under a key the server minted, and carries it into a new account", async () => {
+    process.env.NODE_ENV = "production";
+    try {
+      const fake = fakePlayers();
+      __setPlayersForTest(fake);
+      const { room, c, got } = await join({ guestKey: "" });
+      fake.release();
+      await sleep(150);
+      const key = got.last.noProgress?.guestKey;
+      assert.match(key, /^[a-f0-9]{48}$/);
+      c.send("saveProgress", { cash: 321 });
+      await sleep(150);
+      const [id] = [...fake.docs.keys()];
+      assert.ok(id.startsWith("guest:") && !id.includes(key));
+      assert.strictEqual(room.state.players.get(c.sessionId)?.signedIn, false);
+
+      // The same browser again gets its save back; a made-up key shape gets a new one. (Fresh
+      // gates, so the listeners are in place before the loads answer.)
+      const next = fakePlayers([...fake.docs.values()]);
+      __setPlayersForTest(next);
+      const again = await colyseus.connectTo(room, { guestKey: key });
+      const a = listen(again);
+      const junk = await colyseus.connectTo(room, { guestKey: "../x" });
+      const j = listen(junk);
+      next.release();
+      await sleep(200);
+      assert.strictEqual(a.last.progress?.cash, 321);
+      assert.ok(!a.last.progress?.guestKey);
+      assert.ok(j.last.noProgress?.guestKey);
+    } finally {
+      delete process.env.NODE_ENV;
+    }
+  });
+
+  it("moves a guest's save into a new account once", async () => {
+    const fake = fakePlayers();
     __setPlayersForTest(fake);
-    const a = await join({ userId: "fresh" });
-    const b = await join({ userId: "old" });
+    const { c, got } = await join({ guestKey: "a".repeat(48) });
     fake.release();
     await sleep(150);
-    a.c.send("adopt", { spins: 4, dailyStreak: 2, dailyAt: 1000 });
-    b.c.send("adopt", { spins: 50 });
+    c.send("saveProgress", { cash: 55 });
     await sleep(150);
-    a.c.send("adopt", { spins: 90 });
-    await sleep(150);
-    assert.strictEqual(fake.docs.get("fresh")?.spins, 4);
-    assert.strictEqual(fake.docs.get("fresh")?.dailyStreak, 2);
-    assert.strictEqual(fake.docs.get("old")?.spins, undefined);
+    c.send("identify", { userId: "acc", guestKey: "a".repeat(48) });
+    await sleep(200);
+    assert.strictEqual(got.last.progress?.cash, 55);
+    assert.strictEqual(fake.docs.get("acc")?.cash, 55);
   });
 
   it("loads the new identity when a guest signs in mid-session", async () => {

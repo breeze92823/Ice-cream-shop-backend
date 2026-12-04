@@ -89,6 +89,11 @@ export const LEADERBOARD_EVERY_MS = 60 * 1000;
 // so nothing odd is stored.
 export const ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
-// The client's per-browser fallback id for players who are not signed in to Bloxity.
-// Guests are never persisted.
+// A client-made id claimed outside production for a player who isn't signed in: never a save key.
 export const GUEST_ID_PREFIX = "guest-";
+// Guests are saved under a key the SERVER mints (sent once as `guestKey`; the browser keeps only
+// that). The doc id is a hash of it, so a leaked database doesn't hand out anyone's key.
+export const GUEST_KEY_PATTERN = /^[a-f0-9]{48}$/;
+export const GUEST_DOC_PREFIX = "guest:";
+// Close code for a session replaced by a newer one on the same save: that client must not rejoin.
+export const REPLACED_CODE = 4001;

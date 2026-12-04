@@ -1,6 +1,7 @@
+import { createHash, randomBytes } from "node:crypto";
 import { Room, Client, CloseCode } from "colyseus";
 import { WorldState, PlayerState } from "./schema/WorldState.js";
-import { AD_SPIN_PLACEMENT, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PARTY_TICK_MS, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
+import { AD_SPIN_PLACEMENT, GUEST_DOC_PREFIX, GUEST_ID_PREFIX, GUEST_KEY_PATTERN, REPLACED_CODE, LEADERBOARD_EVERY_MS, NAME_MAX, PARTY_TICK_MS, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
 import { getPlayers, type PlayerDoc } from "../db.js";
 import { sanitizeProgress } from "../sanitize.js";
 import { addSpin, spinWheel, wheelFrom, type WheelState } from "../wheel.js";
@@ -18,8 +19,11 @@ type Rewards = WheelState & DailyState;
 interface Identity {
   token?: unknown; // Bloxity game token: the only identity production trusts
   userId?: unknown; // local development and tests only
+  guestKey?: unknown; // the key this server gave the browser for its guest save ("" = none yet)
   username?: unknown;
 }
+
+const guestDoc = (key: unknown) => (typeof key === "string" && GUEST_KEY_PATTERN.test(key) ? GUEST_DOC_PREFIX + createHash("sha256").update(key).digest("hex") : "");
 
 function sanitizeName(raw: unknown): string {
   return typeof raw === "string" ? raw.slice(0, NAME_MAX) : "";
@@ -50,11 +54,9 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   // before the load answered would overwrite the stored progress with a fresh player's defaults.
   private loaded = new Set<string>();
   // sessionId -> wheel + daily state (wheel.ts, daily.ts), set once the session's save has been
-  // read. Kept for guests and serverless sessions too (it then lasts the connection; the client
-  // only relies on it when the load said `persisted`).
+  // read. Kept for serverless sessions too (it then lasts the connection; the client only relies
+  // on it when the load said `persisted`).
   private rewards = new Map<string, Rewards>();
-  // sessionIds on a brand new account, which may still hand over its browser rewards (`adopt`).
-  private adoptable = new Set<string>();
   // sessionId -> a counter, so only the newest identity check of a session lands.
   private checks = new Map<string, number>();
   // sessionId -> what the platform has been told (leaderboard scores) and the badges held.
@@ -63,6 +65,9 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   // sessionId -> the guest ids its verified account played as before (guest progress follows).
   private carried = new Map<string, string[]>();
   teams = new Teams();
+
+  // sessionId -> a freshly minted guest key, handed over with that save's load answer.
+  private minted = new Map<string, string>();
 
   messages = {
     // Debounced push of the client's whole progress. Upserts, so a first save creates the document.
@@ -180,17 +185,6 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       client.send("adSpinResult", { ok: true });
       await this.saveRewards(client.sessionId, s);
     },
-    // A new account brings the spins and streak it had in the browser ({ spins, wheelAt, dailyAt,
-    // dailyStreak }), once, and only when the load found no save.
-    adopt: async (client: Client, msg: unknown) => {
-      const s = this.rewards.get(client.sessionId);
-      if (!s || !msg || typeof msg !== "object" || !this.adoptable.delete(client.sessionId)) return;
-      const now = Date.now();
-      Object.assign(s, wheelFrom(msg, now), readDaily(msg, now));
-      client.send("wheel", this.wheelView(s));
-      client.send("daily", this.dailyView(s));
-      await this.saveRewards(client.sessionId, s);
-    },
     // LIMITED shop stock over the room (limited.ts), for hosts where only the socket is reachable.
     limited: async (client: Client) => {
       try {
@@ -233,7 +227,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       if (!p) return;
       if (typeof msg?.username === "string") p.username = sanitizeName(msg.username);
       if (typeof msg?.pfp === "string") p.pfp = sanitizePfp(msg.pfp);
-      if (typeof msg?.userId === "string" || typeof msg?.token === "string") void this.checkIdentity(client, p, msg);
+      if (typeof msg?.userId === "string" || typeof msg?.token === "string" || typeof msg?.guestKey === "string") void this.checkIdentity(client, p, msg);
     },
   };
 
@@ -330,8 +324,9 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   }
 
   // Settles who a session is. A Bloxity token is verified with the platform and only its answer is
-  // used. Without a token the client is a guest -- except outside production, where the claimed
-  // userId is taken so local development and tests can save without Bloxity.
+  // used. Without a verified token the player is a guest, saved under the guest key this server
+  // gave their browser (a new one is minted when they have none). Outside production a claimed
+  // userId is taken, so local development and tests can save without Bloxity.
   private async checkIdentity(client: Client, p: PlayerState, who: Identity) {
     const n = (this.checks.get(client.sessionId) ?? 0) + 1;
     this.checks.set(client.sessionId, n);
@@ -343,11 +338,20 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       if (user) {
         userId = user.id;
         bid = bareId(user.id);
-        this.carried.set(client.sessionId, user.carriedFrom);
         p.username = sanitizeName(user.name);
+        // A new account may take over a guest save: Boxity's guests, then this browser's.
+        this.carried.set(client.sessionId, [...user.carriedFrom, guestDoc(who.guestKey)].filter(Boolean));
       }
     } else if (process.env.NODE_ENV !== "production" && typeof who.userId === "string") {
       userId = who.userId;
+      if (guestDoc(who.guestKey)) this.carried.set(client.sessionId, [guestDoc(who.guestKey)]);
+    }
+    if (!userId || userId.startsWith(GUEST_ID_PREFIX)) {
+      if (typeof who.guestKey === "string") {
+        let key = who.guestKey;
+        if (!guestDoc(key)) this.minted.set(client.sessionId, (key = randomBytes(24).toString("hex")));
+        userId = guestDoc(key);
+      } else userId = "";
     }
     p.bid = bid;
     this.setUserId(client, p, userId);
@@ -409,12 +413,12 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.state.players.delete(sessionId);
     this.checks.delete(sessionId);
     this.carried.delete(sessionId);
+    this.minted.delete(sessionId);
     this.reported.delete(sessionId);
     this.userIds.delete(sessionId);
     this.identified.delete(sessionId);
     this.loaded.delete(sessionId);
     this.rewards.delete(sessionId);
-    this.adoptable.delete(sessionId);
   }
 
   private wheelView(s: WheelState) {
@@ -458,8 +462,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.reported.delete(client.sessionId);
     this.loaded.delete(client.sessionId); // no writes until the new identity's save is read
     this.rewards.delete(client.sessionId); // nor spins or daily claims
-    this.adoptable.delete(client.sessionId);
-    p.signedIn = !!userId;
+    p.signedIn = !!userId && !userId.startsWith(GUEST_DOC_PREFIX);
 
     if (userId) {
       // Evict any OTHER live session already claiming this account, so one account never has
@@ -471,7 +474,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
         const stale = this.clients.find((c) => c.sessionId === sid);
         if (stale) {
           try {
-            stale.leave(CloseCode.CONSENTED);
+            stale.leave(REPLACED_CODE);
           } catch {
             // Already gone -- nothing to clean up.
           }
@@ -527,9 +530,10 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.rewards.set(client.sessionId, rewards);
     // `persisted`: this session's progress is stored here (signed in, and there is a database).
     const persisted = !!userId && !!players;
-    if (persisted && !doc) this.adoptable.add(client.sessionId);
-    if (!doc) client.send("noProgress", { persisted, serverTime: now });
-    else client.send("progress", { ...(sanitizeProgress(doc) ?? {}), persisted, serverTime: now });
+    const guestKey = this.minted.get(client.sessionId);
+    this.minted.delete(client.sessionId);
+    if (!doc) client.send("noProgress", { persisted, serverTime: now, guestKey });
+    else client.send("progress", { ...(sanitizeProgress(doc) ?? {}), persisted, serverTime: now, guestKey });
     client.send("wheel", this.wheelView(rewards));
     client.send("daily", this.dailyView(rewards));
     void this.sendLeaderboard(client);

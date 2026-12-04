@@ -9,7 +9,7 @@ import { LEADERBOARD_STATS } from "./constants.js";
 // A saved player: the client's progress (src/save.js `snapshot()`, bounded by sanitize.ts) plus
 // the server-owned wheel and daily fields.
 export interface PlayerDoc {
-  _id: string; // Bloxity user id -- see WorldRoom.ts (guests are never saved)
+  _id: string; // verified Bloxity user id, or "guest:<hash of the guest key>" (WorldRoom.ts)
   username?: string; // display name as of the last save
   cash?: number;
   wins?: number; // chapter wins in total
