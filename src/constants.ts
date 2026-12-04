@@ -1,5 +1,5 @@
 // Keep in step with the client's src/config.js by hand.
-export const ROOM_MAX_CLIENTS = 50;
+export const ROOM_MAX_CLIENTS = 20;
 
 // The game's slug on bloxity.io (client GAME_SLUG).
 export const GAME_SLUG = "ice-cream-shop";
