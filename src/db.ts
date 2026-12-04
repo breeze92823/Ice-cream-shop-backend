@@ -28,6 +28,7 @@ export interface PlayerDoc {
   dailyAt?: number;
   dailyStreak?: number;
   lastSeen?: number; // epoch ms the player last left
+  carriedTo?: string; // a guest save already copied into this account
   version: number;
   updatedAt: Date;
 }

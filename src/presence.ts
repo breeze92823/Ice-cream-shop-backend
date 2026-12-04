@@ -26,6 +26,12 @@ export function applyStatus(p: PlayerState, msg: unknown): void {
   if (typeof v === "boolean") p.inRun = v;
 }
 
+// `emote` { id }: the Boxity emote the player is playing ("" = stopped). The id is opaque.
+export function applyEmote(p: PlayerState, msg: unknown): void {
+  const id = (msg as { id?: unknown })?.id;
+  if (typeof id === "string" && /^[A-Za-z0-9]{0,32}$/.test(id)) p.emote = id;
+}
+
 // `setAvatar` { avatar }: the Bloxity look as an opaque JSON string ("" = default), length-capped.
 export function applyAvatar(p: PlayerState, msg: unknown): void {
   const a = (msg as { avatar?: unknown })?.avatar;

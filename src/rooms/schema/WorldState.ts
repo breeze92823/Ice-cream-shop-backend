@@ -7,6 +7,10 @@ export const PlayerState = schema(
     username: t.string().default(""), // client-reported Bloxity displayName/username, not validated
     signedIn: t.boolean().default(false), // has a Bloxity id: only signed-in players are saved
     pfp: t.string().default(""), // Bloxity profile picture URL ("" = none)
+    bid: t.string().default(""), // verified Bloxity id (chat bubbles match on it), "" = none
+    team: t.string().default(""), // the party pad team, while in its run (pads.ts)
+    host: t.boolean().default(false), // simulates its team's shared shop (coop.ts)
+    emote: t.string().default(""), // Boxity emote id being played, "" = none
     // Presence (presence.ts, `pose` / `status` / `setAvatar`): what the others draw in the lobby.
     x: t.float64().default(0), // feet position, world m
     y: t.float64().default(0),

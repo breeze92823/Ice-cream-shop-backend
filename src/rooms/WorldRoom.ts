@@ -1,15 +1,25 @@
 import { Room, Client, CloseCode } from "colyseus";
 import { WorldState, PlayerState } from "./schema/WorldState.js";
-import { GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
+import { AD_SPIN_PLACEMENT, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PARTY_TICK_MS, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
 import { getPlayers, type PlayerDoc } from "../db.js";
 import { sanitizeProgress } from "../sanitize.js";
 import { addSpin, spinWheel, wheelFrom, type WheelState } from "../wheel.js";
 import { claimDaily, readDaily, type DailyState } from "../daily.js";
-import { applyAvatar, applyPose, applyStatus } from "../presence.js";
+import { applyAvatar, applyEmote, applyPose, applyStatus } from "../presence.js";
+import { awardBadges, bareId, canReport, earnedBadges, ownedBadges, reportScores, verifyReward, verifyToken, type BadgeProgress } from "../bloxity.js";
+import { Pads, validPad, type Group, type JoinRequest } from "../pads.js";
+import { Teams } from "../coop.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
 import { claim, limitedItems } from "../limited.js";
 
 type Rewards = WheelState & DailyState;
+
+// Who a client says it is, on join or `identify`.
+interface Identity {
+  token?: unknown; // Bloxity game token: the only identity production trusts
+  userId?: unknown; // local development and tests only
+  username?: unknown;
+}
 
 function sanitizeName(raw: unknown): string {
   return typeof raw === "string" ? raw.slice(0, NAME_MAX) : "";
@@ -45,6 +55,14 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   private rewards = new Map<string, Rewards>();
   // sessionIds on a brand new account, which may still hand over its browser rewards (`adopt`).
   private adoptable = new Set<string>();
+  // sessionId -> a counter, so only the newest identity check of a session lands.
+  private checks = new Map<string, number>();
+  // sessionId -> what the platform has been told (leaderboard scores) and the badges held.
+  private reported = new Map<string, { scores: string; badges: Set<string> | null; save: BadgeProgress }>();
+  pads = new Pads();
+  // sessionId -> the guest ids its verified account played as before (guest progress follows).
+  private carried = new Map<string, string[]>();
+  teams = new Teams();
 
   messages = {
     // Debounced push of the client's whole progress. Upserts, so a first save creates the document.
@@ -70,9 +88,52 @@ export class WorldRoom extends Room<{ state: WorldState }> {
           },
           { upsert: true },
         );
+        void this.tellPlatform(client.sessionId, patch);
       } catch (err) {
         console.warn("[WorldRoom] saveProgress failed", err);
       }
+    },
+    // Party pads (pads.ts). `padPeek` { pad } -> `pad` { pad, group | null }; `padJoin` { pad,
+    // chapter, mode, friendsOnly, friends } -> `party` (to every member) or `partyDenied`
+    // { reason }; `padLeave`. Starting sends each member `partyStart` { team, chapter, mode, size }.
+    padPeek: (client: Client, msg: { pad?: unknown }) => {
+      if (!validPad(msg?.pad)) return;
+      const g = this.pads.groups.get(msg.pad);
+      client.send("pad", { pad: msg.pad, group: g ? this.groupView(g) : null });
+    },
+    padJoin: (client: Client, msg: JoinRequest) => {
+      const p = this.state.players.get(client.sessionId);
+      if (!p || p.inRun) return;
+      if (this.pads.groupOf(client.sessionId)?.pad !== msg?.pad) this.leavePad(client.sessionId);
+      const r = this.pads.join(client.sessionId, p.bid, msg, Date.now());
+      if ("reason" in r) return client.send("partyDenied", { reason: r.reason });
+      this.leaveTeam(client.sessionId);
+      this.sendGroup(r.group);
+    },
+    padLeave: (client: Client) => this.leavePad(client.sessionId),
+    // Co-op (coop.ts): `coopState` host -> team, `coopOp` member -> host, `coopRes` { to } host ->
+    // member; all arrive with `from`. `coopLeave` = this shift is over; `coopYield` = the host's
+    // tab is hidden.
+    coopState: (client: Client, msg: unknown) => {
+      const team = this.teams.teamOf(client.sessionId);
+      if (!team || this.teams.hostOf(team) !== client.sessionId) return;
+      this.relay(this.teams.members(team).filter((id) => id !== client.sessionId), "coopState", client, msg);
+    },
+    coopOp: (client: Client, msg: unknown) => {
+      const team = this.teams.teamOf(client.sessionId);
+      const host = this.teams.hostOf(team);
+      if (team && host !== client.sessionId) this.relay([host], "coopOp", client, msg);
+    },
+    coopRes: (client: Client, msg: { to?: unknown }) => {
+      const team = this.teams.teamOf(client.sessionId);
+      if (!team || this.teams.hostOf(team) !== client.sessionId) return;
+      if (typeof msg?.to === "string" && this.teams.members(team).includes(msg.to)) this.relay([msg.to], "coopRes", client, msg);
+    },
+    coopLeave: (client: Client) => this.leaveTeam(client.sessionId),
+    coopYield: (client: Client) => this.announceHost(this.teams.yield(client.sessionId)),
+    emote: (client: Client, msg: unknown) => {
+      const p = this.state.players.get(client.sessionId);
+      if (p) applyEmote(p, msg);
     },
     // Claims today's Daily Reward. The server decides: answers `dailyResult`
     // { ok, day, dailyAt, dailyStreak, serverTime }; the client only grants the Cash on ok.
@@ -105,6 +166,18 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       if (!s) return;
       addSpin(s);
       client.send("wheel", this.wheelView(s));
+      await this.saveRewards(client.sessionId, s);
+    },
+    // A watched rewarded ad: one more spin once Boxity confirms its token. `adSpinResult` { ok }.
+    adSpin: async (client: Client, msg: { rewardToken?: unknown }) => {
+      const p = this.state.players.get(client.sessionId);
+      if (!p || !this.rewards.has(client.sessionId)) return client.send("adSpinResult", { ok: false });
+      const ok = await verifyReward(msg?.rewardToken, AD_SPIN_PLACEMENT, p.bid);
+      const s = this.rewards.get(client.sessionId); // the identity may have changed meanwhile
+      if (!ok || !s) return client.send("adSpinResult", { ok: false });
+      addSpin(s);
+      client.send("wheel", this.wheelView(s));
+      client.send("adSpinResult", { ok: true });
       await this.saveRewards(client.sessionId, s);
     },
     // A new account brings the spins and streak it had in the browser ({ spins, wheelAt, dailyAt,
@@ -144,7 +217,10 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     },
     status: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
-      if (p) applyStatus(p, msg);
+      if (!p) return;
+      const was = p.inRun;
+      applyStatus(p, msg);
+      if (was && !p.inRun) this.leaveTeam(client.sessionId); // back from the run
     },
     setAvatar: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
@@ -152,12 +228,12 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     },
     // Re-states identity after a login/logout that happens AFTER join (a guest who signs in
     // mid-session). The server answers with progress/noProgress for the new identity.
-    identify: (client: Client, msg: { username?: string; userId?: string; pfp?: string }) => {
+    identify: (client: Client, msg: Identity & { pfp?: unknown }) => {
       const p = this.state.players.get(client.sessionId);
       if (!p) return;
       if (typeof msg?.username === "string") p.username = sanitizeName(msg.username);
       if (typeof msg?.pfp === "string") p.pfp = sanitizePfp(msg.pfp);
-      if (typeof msg?.userId === "string") this.setUserId(client, p, msg.userId);
+      if (typeof msg?.userId === "string" || typeof msg?.token === "string") void this.checkIdentity(client, p, msg);
     },
   };
 
@@ -167,6 +243,66 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.clock.setInterval(() => {
       for (const c of this.clients) void this.sendLeaderboard(c);
     }, LEADERBOARD_EVERY_MS);
+    this.clock.setInterval(() => {
+      for (const g of this.pads.due(Date.now())) this.startGroup(g);
+    }, PARTY_TICK_MS);
+  }
+
+  private groupView(g: Group) {
+    const members = g.members.map((id) => {
+      const p = this.state.players.get(id);
+      return { id, name: p?.username || "Player", pfp: p?.pfp || "" };
+    });
+    return { pad: g.pad, chapter: g.chapter, mode: g.mode, size: g.size, friendsOnly: g.friendsOnly, members, startsIn: Math.max(0, g.startAt - Date.now()) };
+  }
+
+  private toMembers(g: Group, type: string, msg: unknown) {
+    for (const c of this.clients) if (g.members.includes(c.sessionId)) c.send(type, msg);
+  }
+
+  private sendGroup(g: Group) {
+    if (g.members.length) this.toMembers(g, "party", this.groupView(g));
+  }
+
+  private relay(to: string[], type: string, from: Client, msg: unknown) {
+    if (!msg || typeof msg !== "object") return;
+    for (const c of this.clients) if (to.includes(c.sessionId)) c.send(type, { ...msg, from: from.sessionId });
+  }
+
+  private announceHost(team: string) {
+    if (!team) return;
+    const host = this.teams.hostOf(team);
+    for (const id of this.teams.members(team)) {
+      const p = this.state.players.get(id);
+      if (p) p.host = id === host;
+    }
+  }
+
+  private leaveTeam(sessionId: string) {
+    const team = this.teams.leave(sessionId);
+    const p = this.state.players.get(sessionId);
+    if (p) {
+      p.team = "";
+      p.host = false;
+    }
+    this.announceHost(team);
+  }
+
+  private leavePad(sessionId: string) {
+    const g = this.pads.leave(sessionId, Date.now());
+    if (g) this.sendGroup(g);
+  }
+
+  private startGroup(g: Group) {
+    const team = `${this.roomId}-${g.pad}-${Date.now().toString(36)}`;
+    for (const id of g.members) {
+      this.leaveTeam(id);
+      const p = this.state.players.get(id);
+      if (p) p.team = team;
+    }
+    this.teams.create(team, g.members);
+    this.announceHost(team);
+    this.toMembers(g, "partyStart", { team, pad: g.pad, chapter: g.chapter, mode: g.mode, size: g.members.length });
   }
 
   // `leaderboard` { boards: { wins|bestRun: [{ name, value }] }, mine: { wins|bestRun: { rank, value } | null } }.
@@ -181,7 +317,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }
   }
 
-  onJoin(client: Client, options?: { username?: string; userId?: string; pfp?: string; pose?: unknown; status?: unknown; avatar?: string }) {
+  onJoin(client: Client, options?: Identity & { pfp?: string; pose?: unknown; status?: unknown; avatar?: string }) {
     const p = new PlayerState();
     p.username = sanitizeName(options?.username);
     p.pfp = sanitizePfp(options?.pfp);
@@ -190,7 +326,52 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     applyStatus(p, options?.status);
     applyAvatar(p, options);
     this.state.players.set(client.sessionId, p);
-    this.setUserId(client, p, typeof options?.userId === "string" ? options.userId : "");
+    void this.checkIdentity(client, p, options ?? {});
+  }
+
+  // Settles who a session is. A Bloxity token is verified with the platform and only its answer is
+  // used. Without a token the client is a guest -- except outside production, where the claimed
+  // userId is taken so local development and tests can save without Bloxity.
+  private async checkIdentity(client: Client, p: PlayerState, who: Identity) {
+    const n = (this.checks.get(client.sessionId) ?? 0) + 1;
+    this.checks.set(client.sessionId, n);
+    let userId = "";
+    let bid = "";
+    if (typeof who.token === "string" && who.token) {
+      const user = await verifyToken(who.token);
+      if (this.state.players.get(client.sessionId) !== p || this.checks.get(client.sessionId) !== n) return;
+      if (user) {
+        userId = user.id;
+        bid = bareId(user.id);
+        this.carried.set(client.sessionId, user.carriedFrom);
+        p.username = sanitizeName(user.name);
+      }
+    } else if (process.env.NODE_ENV !== "production" && typeof who.userId === "string") {
+      userId = who.userId;
+    }
+    p.bid = bid;
+    this.setUserId(client, p, userId);
+  }
+
+  // Platform leaderboards and Game Ribbons for a verified player's stored save.
+  private async tellPlatform(sessionId: string, save: BadgeProgress) {
+    const userId = this.userIds.get(sessionId);
+    const bid = this.state.players.get(sessionId)?.bid;
+    if (!userId || !bid || !canReport()) return;
+    let r = this.reported.get(sessionId);
+    if (!r) this.reported.set(sessionId, (r = { scores: "", badges: null, save: {} }));
+    r.save = { ...r.save, ...save, bestRun: Math.min(r.save.bestRun || Infinity, save.bestRun || Infinity) };
+    if (r.save.bestRun === Infinity) r.save.bestRun = 0;
+    const scores = `${r.save.wins ?? 0}/${r.save.bestRun}`;
+    if (scores !== r.scores) {
+      r.scores = scores;
+      await reportScores(userId, r.save.wins ?? 0, r.save.bestRun ?? 0);
+    }
+    r.badges ??= await ownedBadges(userId);
+    const held = r.badges;
+    const fresh = earnedBadges(r.save).filter((k) => !held.has(k));
+    for (const k of fresh) held.add(k);
+    if (!(await awardBadges(userId, fresh))) for (const k of fresh) held.delete(k);
   }
 
   // A deliberate `room.leave()` closes with CONSENTED -- drop the player at once. Anything
@@ -223,7 +404,12 @@ export class WorldRoom extends Room<{ state: WorldState }> {
 
   // Drops a session's per-connection bookkeeping.
   private forgetSession(sessionId: string) {
+    this.leavePad(sessionId);
+    this.leaveTeam(sessionId);
     this.state.players.delete(sessionId);
+    this.checks.delete(sessionId);
+    this.carried.delete(sessionId);
+    this.reported.delete(sessionId);
     this.userIds.delete(sessionId);
     this.identified.delete(sessionId);
     this.loaded.delete(sessionId);
@@ -259,8 +445,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }
   }
 
-  // Client-trusted Bloxity user id (guest ids are dropped, see GUEST_ID_PREFIX). It is NOT
-  // verified: a client that knows another player's id could claim it.
+  // Applies a settled identity (checkIdentity): "" or a guest id (GUEST_ID_PREFIX) = guest.
   // Called from both onJoin and `identify`; answers with progress / noProgress / serverError.
   private setUserId(client: Client, p: PlayerState, raw: string) {
     let userId = raw.slice(0, 128);
@@ -270,6 +455,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     // No change (e.g. a username-only identify) -- but the very first call must still answer.
     if (userId === prev && this.identified.has(client.sessionId)) return;
     this.identified.add(client.sessionId);
+    this.reported.delete(client.sessionId);
     this.loaded.delete(client.sessionId); // no writes until the new identity's save is read
     this.rewards.delete(client.sessionId); // nor spins or daily claims
     this.adoptable.delete(client.sessionId);
@@ -301,6 +487,22 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     void this.loadProgress(client, userId, p);
   }
 
+  // A new account takes over the progress of the first guest this browser played as (Boxity names
+  // them). The guest save is marked used, so it can never be copied into a second account.
+  private async carryGuest(sessionId: string, userId: string): Promise<PlayerDoc | null> {
+    const players = getPlayers()!;
+    for (const guest of this.carried.get(sessionId) ?? []) {
+      const old = await players.findOne({ _id: guest });
+      if (!old || old.carriedTo) continue;
+      const marked = await players.updateOne({ _id: guest, carriedTo: { $exists: false } }, { $set: { carriedTo: userId } });
+      if (!marked.modifiedCount) continue;
+      const { _id, carriedTo, ...progress } = old;
+      await players.updateOne({ _id: userId }, { $set: { ...progress, updatedAt: new Date() } }, { upsert: true });
+      return { ...progress, _id: userId };
+    }
+    return null;
+  }
+
   // Sends the saved doc to just this client so it can hydrate its state ("progress"), or
   // "noProgress" when there is nothing to load (new account, guest, or Mongo unset). A failed read
   // sends "serverError" and keeps saving off, so a save that could not be read is never overwritten.
@@ -309,7 +511,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     let doc: PlayerDoc | null = null;
     if (userId && players) {
       try {
-        doc = await players.findOne({ _id: userId });
+        doc = (await players.findOne({ _id: userId })) ?? (await this.carryGuest(client.sessionId, userId));
       } catch (err) {
         console.warn("[WorldRoom] loadProgress failed", err);
         client.send("serverError", {});
@@ -331,5 +533,6 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     client.send("wheel", this.wheelView(rewards));
     client.send("daily", this.dailyView(rewards));
     void this.sendLeaderboard(client);
+    void this.tellPlatform(client.sessionId, doc ?? {});
   }
 }
