@@ -37,6 +37,24 @@ describe("party pads", () => {
     assert.deepStrictEqual(pads.join("e", "", { pad: 2, chapter: 1, mode: "toString" }, 0), { reason: "invalid" });
   });
 
+  it("shows the whole lobby a pad as its group changes, so a player still picking can join", async () => {
+    const room = await colyseus.createRoom<WorldState>("world", {});
+    const [a, b] = await Promise.all(["a", "b"].map((n) => colyseus.connectTo(room, { userId: `guest-${n}`, username: n })));
+    const [, gb] = [a, b].map(listen);
+    b.send("padPeek", { pad: 3 }); // stepped on first: nobody yet
+    await sleep(50);
+    assert.strictEqual(gb.last.pad.group, null);
+    a.send("padJoin", { pad: 3, chapter: 1, mode: "trio" });
+    await sleep(50);
+    assert.deepStrictEqual([gb.last.pad.pad, gb.last.pad.group.mode, gb.last.pad.group.members.length], [3, "trio", 1]);
+    a.send("padJoin", { pad: 4, chapter: 1, mode: "duo" }); // moves on
+    await sleep(50);
+    assert.deepStrictEqual(gb.all.pad.slice(-2).map((m: any) => [m.pad, m.group?.mode ?? null]), [[3, null], [4, "duo"]]);
+    a.send("padLeave");
+    await sleep(50);
+    assert.deepStrictEqual([gb.last.pad.pad, gb.last.pad.group], [4, null]);
+  });
+
   it("gives the players on one pad one team, and others none", async function () {
     const room = await colyseus.createRoom<WorldState>("world", {});
     const [a, b, c] = await Promise.all(["a", "b", "c"].map((n) => colyseus.connectTo(room, { userId: `guest-${n}`, username: n })));

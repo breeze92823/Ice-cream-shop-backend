@@ -98,13 +98,12 @@ export class WorldRoom extends Room<{ state: WorldState }> {
         console.warn("[WorldRoom] saveProgress failed", err);
       }
     },
-    // Party pads (pads.ts). `padPeek` { pad } -> `pad` { pad, group | null }; `padJoin` { pad,
+    // Party pads (pads.ts). `padPeek` { pad } -> `pad` { pad, group | null }, which everyone also
+    // gets whenever that pad's group changes; `padJoin` { pad,
     // chapter, mode, friendsOnly, friends } -> `party` (to every member) or `partyDenied`
     // { reason }; `padLeave`. Starting sends each member `partyStart` { team, chapter, mode, size }.
     padPeek: (client: Client, msg: { pad?: unknown }) => {
-      if (!validPad(msg?.pad)) return;
-      const g = this.pads.groups.get(msg.pad);
-      client.send("pad", { pad: msg.pad, group: g ? this.groupView(g) : null });
+      if (validPad(msg?.pad)) client.send("pad", this.padView(msg.pad));
     },
     padJoin: (client: Client, msg: JoinRequest) => {
       const p = this.state.players.get(client.sessionId);
@@ -254,8 +253,16 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     for (const c of this.clients) if (g.members.includes(c.sessionId)) c.send(type, msg);
   }
 
+  private padView(pad: number) {
+    const g = this.pads.groups.get(pad);
+    return { pad, group: g ? this.groupView(g) : null };
+  }
+
+  // A changed group: its members get `party`, and the whole lobby sees the pad (so a player still
+  // picking on it can join, and the pad shows who is gathering there).
   private sendGroup(g: Group) {
     if (g.members.length) this.toMembers(g, "party", this.groupView(g));
+    this.broadcast("pad", this.padView(g.pad));
   }
 
   private relay(to: string[], type: string, from: Client, msg: unknown) {
@@ -297,6 +304,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.teams.create(team, g.members);
     this.announceHost(team);
     this.toMembers(g, "partyStart", { team, pad: g.pad, chapter: g.chapter, mode: g.mode, size: g.members.length });
+    this.broadcast("pad", this.padView(g.pad)); // free again
   }
 
   // `leaderboard` { boards: { wins|bestRun: [{ name, value }] }, mine: { wins|bestRun: { rank, value } | null } }.
