@@ -3,9 +3,10 @@ import { defineServer, defineRoom, monitor, playground, WebSocketTransport } fro
 
 import { WorldRoom } from "./rooms/WorldRoom.js";
 import { MAX_PAYLOAD_BYTES } from "./constants.js";
+import { limitedRoutes } from "./limited.js";
 
 const server = defineServer({
-  // saveProgress carries the owned boats/engines/trails/pets, over the default 4 KB message cap.
+  // saveProgress carries the whole save and setAvatar the look: allow more than the 4 KB default.
   transport: new WebSocketTransport({ maxPayload: MAX_PAYLOAD_BYTES }),
 
   rooms: {
@@ -24,6 +25,9 @@ const server = defineServer({
     app.use(cors({
       origin: process.env.CLIENT_ORIGIN || "*",
     }));
+
+    // LIMITED shop items' worldwide stock (limited.ts).
+    limitedRoutes(app);
 
     // Dev-only tooling -- never expose in production.
     if (process.env.NODE_ENV !== "production") {

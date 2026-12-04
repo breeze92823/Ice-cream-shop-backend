@@ -5,6 +5,7 @@ import type appConfig from "../src/app.config.js";
 import { WorldState } from "../src/rooms/schema/WorldState.js";
 import { __setPlayersForTest } from "../src/db.js";
 import { fakePlayers, sleep } from "./fakePlayers.js";
+import { listen } from "./messages.js";
 import { testServer } from "./server.js";
 
 describe("progress", () => {
@@ -13,26 +14,32 @@ describe("progress", () => {
   beforeEach(async () => await colyseus.cleanup());
   afterEach(() => __setPlayersForTest(null));
 
-  it("sends a saved player their progress and saves what they send back", async () => {
-    const fake = fakePlayers([{ _id: "u1", trophies: 5000, boats: ["raft", "canoe"], boat: "canoe", bestDistance: 900, version: 1, updatedAt: new Date() }]);
-    __setPlayersForTest(fake);
+  async function join(options: object) {
     const room = await colyseus.createRoom<WorldState>("world", {});
-    const c = await colyseus.connectTo(room, { userId: "u1", username: "Ann" });
-    let got: any = null;
-    c.onMessage("progress", (m: any) => (got = m));
+    const c = await colyseus.connectTo(room, options);
+    return { room, c, got: listen(c) };
+  }
+
+  it("sends a saved player their progress and saves what they send back", async () => {
+    const fake = fakePlayers([{ _id: "u1", cash: 5000, upgrades: { speed: 2 }, bestRun: 200, spins: 3, version: 1, updatedAt: new Date() }]);
+    __setPlayersForTest(fake);
+    const { c, got } = await join({ userId: "u1", username: "Ann" });
     fake.release();
     await sleep(150);
-    assert.strictEqual(got?.trophies, 5000);
-    assert.deepStrictEqual(got?.boats, ["raft", "canoe"]);
-    assert.strictEqual(got?.boat, "canoe");
+    assert.strictEqual(got.last.progress?.cash, 5000);
+    assert.deepStrictEqual(got.last.progress?.upgrades, { speed: 2 });
+    assert.strictEqual(got.last.progress?.persisted, true);
+    assert.strictEqual(got.last.wheel?.spins, 3);
 
-    c.send("saveProgress", { trophies: 7000, gems: 3, bestDistance: 400, engines: ["basic"], engine: "basic", hack: 1 });
+    c.send("saveProgress", { cash: 7000, wins: 1, bestRun: 250, items: { hearts: 2, spins: 99 }, tools: { owned: { bucket: 1 }, equipped: "bucket" }, hack: 1 });
     await sleep(150);
     const doc = fake.docs.get("u1")! as any;
-    assert.strictEqual(doc.trophies, 7000);
-    assert.strictEqual(doc.gems, 3);
-    assert.strictEqual(doc.engine, "basic");
-    assert.strictEqual(doc.bestDistance, 900, "the personal best never goes down");
+    assert.strictEqual(doc.cash, 7000);
+    assert.strictEqual(doc.wins, 1);
+    assert.deepStrictEqual(doc.items, { hearts: 2 }, "spins are the server's");
+    assert.strictEqual(doc.spins, 3);
+    assert.strictEqual(doc.tools.owned.bucket, 1);
+    assert.strictEqual(doc.bestRun, 200, "the best time never gets worse");
     assert.strictEqual(doc.username, "Ann");
     assert.ok(!("hack" in doc));
   });
@@ -40,58 +47,65 @@ describe("progress", () => {
   it("creates a new account's save and never saves a guest", async () => {
     const fake = fakePlayers();
     __setPlayersForTest(fake);
-    const room = await colyseus.createRoom<WorldState>("world", {});
-    const c = await colyseus.connectTo(room, { userId: "new1" });
-    let none = false;
-    c.onMessage("noProgress", () => (none = true));
+    const { room, c, got } = await join({ userId: "new1" });
     fake.release();
     await sleep(150);
-    assert.ok(none);
-    c.send("saveProgress", { trophies: 10 });
+    assert.strictEqual(got.last.noProgress?.persisted, true);
+    c.send("saveProgress", { cash: 10 });
     await sleep(150);
-    assert.strictEqual(fake.docs.get("new1")?.trophies, 10);
+    assert.strictEqual(fake.docs.get("new1")?.cash, 10);
 
     const guest = await colyseus.connectTo(room, { userId: "guest-abc" });
-    guest.onMessage("noProgress", () => {});
+    listen(guest);
     await sleep(150);
-    guest.send("saveProgress", { trophies: 99 });
+    guest.send("saveProgress", { cash: 99 });
     await sleep(150);
     assert.strictEqual(fake.docs.size, 1, "a guest is never written");
     assert.strictEqual(room.state.players.get(guest.sessionId)?.signedIn, false);
   });
 
-  it("loads the new identity when a guest signs in mid-session", async () => {
-    const fake = fakePlayers([{ _id: "u2", trophies: 42, version: 1, updatedAt: new Date() }]);
+  it("lets only a brand new account adopt its browser rewards, once", async () => {
+    const fake = fakePlayers([{ _id: "old", cash: 1, version: 1, updatedAt: new Date() }]);
     __setPlayersForTest(fake);
-    const room = await colyseus.createRoom<WorldState>("world", {});
-    const c = await colyseus.connectTo(room, { userId: "guest-x" });
-    let got: any = null;
-    c.onMessage("noProgress", () => {});
-    c.onMessage("progress", (m: any) => (got = m));
+    const a = await join({ userId: "fresh" });
+    const b = await join({ userId: "old" });
+    fake.release();
+    await sleep(150);
+    a.c.send("adopt", { spins: 4, dailyStreak: 2, dailyAt: 1000 });
+    b.c.send("adopt", { spins: 50 });
+    await sleep(150);
+    a.c.send("adopt", { spins: 90 });
+    await sleep(150);
+    assert.strictEqual(fake.docs.get("fresh")?.spins, 4);
+    assert.strictEqual(fake.docs.get("fresh")?.dailyStreak, 2);
+    assert.strictEqual(fake.docs.get("old")?.spins, undefined);
+  });
+
+  it("loads the new identity when a guest signs in mid-session", async () => {
+    const fake = fakePlayers([{ _id: "u2", cash: 42, version: 1, updatedAt: new Date() }]);
+    __setPlayersForTest(fake);
+    const { room, c, got } = await join({ userId: "guest-x" });
     fake.release();
     await sleep(150);
     c.send("identify", { userId: "u2", username: "Bea" });
     await sleep(150);
-    assert.strictEqual(got?.trophies, 42);
+    assert.strictEqual(got.last.progress?.cash, 42);
     assert.strictEqual(room.state.players.get(c.sessionId)?.signedIn, true);
   });
 
   it("keeps saving off when the save could not be read", async () => {
-    const fake = fakePlayers([{ _id: "u3", trophies: 1e9, version: 1, updatedAt: new Date() }]);
+    const fake = fakePlayers([{ _id: "u3", cash: 1e9, version: 1, updatedAt: new Date() }]);
     (fake as any).findOne = async () => {
       await fake.gate;
       throw new Error("down");
     };
     __setPlayersForTest(fake);
-    const room = await colyseus.createRoom<WorldState>("world", {});
-    const c = await colyseus.connectTo(room, { userId: "u3" });
-    let failed = false;
-    c.onMessage("serverError", () => (failed = true));
+    const { c, got } = await join({ userId: "u3" });
     fake.release();
     await sleep(150);
-    assert.ok(failed);
-    c.send("saveProgress", { trophies: 0 });
+    assert.ok(got.last.serverError);
+    c.send("saveProgress", { cash: 0 });
     await sleep(150);
-    assert.strictEqual(fake.docs.get("u3")!.trophies, 1e9, "the unread save is never overwritten");
+    assert.strictEqual(fake.docs.get("u3")!.cash, 1e9, "the unread save is never overwritten");
   });
 });

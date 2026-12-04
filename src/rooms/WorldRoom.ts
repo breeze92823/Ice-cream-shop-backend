@@ -1,12 +1,15 @@
 import { Room, Client, CloseCode } from "colyseus";
 import { WorldState, PlayerState } from "./schema/WorldState.js";
-import { DISTANCE_MAX, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
+import { GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
 import { getPlayers, type PlayerDoc } from "../db.js";
 import { sanitizeProgress } from "../sanitize.js";
-import { accrue, rollWedge, spinStateFrom, type SpinState } from "../spin.js";
-import { claimDaily, dailyFields, dailyView, readDaily, rollDaily, type DailyState } from "../daily.js";
-import { applyAvatar, applyLoadout, applyPose } from "../presence.js";
+import { addSpin, spinWheel, wheelFrom, type WheelState } from "../wheel.js";
+import { claimDaily, readDaily, type DailyState } from "../daily.js";
+import { applyAvatar, applyPose, applyStatus } from "../presence.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
+import { claim, limitedItems } from "../limited.js";
+
+type Rewards = WheelState & DailyState;
 
 function sanitizeName(raw: unknown): string {
   return typeof raw === "string" ? raw.slice(0, NAME_MAX) : "";
@@ -17,11 +20,11 @@ function sanitizePfp(raw: unknown): string {
 }
 
 /**
- * Room every client joins via `client.joinOrCreate("world", { userId, username })`. Loads and
- * saves each signed-in player's progress (MongoDB, see db.ts) -- the client keeps no save of its
- * own, so this is the only place progress lives. The game is client-authoritative: no gameplay
- * rules live here, saves are only bounded (sanitize.ts). Full rooms spill into a fresh one
- * automatically (maxClients).
+ * Room every client joins via `client.joinOrCreate("world", { userId, username })` (client
+ * src/net/net.js). Loads and saves each signed-in player's progress (MongoDB, see db.ts). The game
+ * is client-authoritative: apart from the wheel and Daily Rewards no gameplay rules live here,
+ * saves are only bounded (sanitize.ts). Full rooms spill into a fresh one automatically
+ * (maxClients).
  */
 export class WorldRoom extends Room<{ state: WorldState }> {
   state = new WorldState();
@@ -36,12 +39,12 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   // sessionIds whose current identity's save has been read: only these may write. A save sent
   // before the load answered would overwrite the stored progress with a fresh player's defaults.
   private loaded = new Set<string>();
-  // sessionId -> Spin wheel state (spin.ts), set once the session's save has been read. Kept for
-  // guests and serverless sessions too (it then lasts the connection).
-  private spinStates = new Map<string, SpinState>();
-  // sessionId -> Daily Reward state (daily.ts), read with the save. Guests and serverless sessions
-  // keep theirs here only (like the rest of their progress, it lasts the session).
-  private dailies = new Map<string, DailyState>();
+  // sessionId -> wheel + daily state (wheel.ts, daily.ts), set once the session's save has been
+  // read. Kept for guests and serverless sessions too (it then lasts the connection; the client
+  // only relies on it when the load said `persisted`).
+  private rewards = new Map<string, Rewards>();
+  // sessionIds on a brand new account, which may still hand over its browser rewards (`adopt`).
+  private adoptable = new Set<string>();
 
   messages = {
     // Debounced push of the client's whole progress. Upserts, so a first save creates the document.
@@ -54,15 +57,15 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       if (!userId) return;
       const players = getPlayers();
       if (!players) return; // Mongo unset/unreachable -- degrade silently
-      // The personal best only ever goes up ($max), so a stale or replayed save can't lower it.
-      const { bestDistance, ...rest } = patch;
+      // The best time only ever goes down ($min), so a stale or replayed save can't worsen it.
+      const { bestRun, ...rest } = patch;
       try {
         await players.updateOne(
           { _id: userId },
           {
             // Display name comes from this connection's own PlayerState, not `msg`.
             $set: { ...rest, username: p.username || "Player", updatedAt: new Date() },
-            ...(bestDistance !== undefined && { $max: { bestDistance } }),
+            ...(bestRun !== undefined && { $min: { bestRun } }),
             $setOnInsert: { version: 1 },
           },
           { upsert: true },
@@ -71,59 +74,77 @@ export class WorldRoom extends Room<{ state: WorldState }> {
         console.warn("[WorldRoom] saveProgress failed", err);
       }
     },
-    // Claims Daily Reward day `msg.day` (0-based). The server decides: answers `dailyResult`
-    // { ok, day, ...state }; the client only grants the reward on ok.
-    claimDaily: async (client: Client, msg: { day?: unknown }) => {
-      const s = this.dailies.get(client.sessionId);
-      const day = msg?.day;
-      if (!s || !this.loaded.has(client.sessionId)) return client.send("dailyResult", { ok: false, day, reason: "loading" });
-      if (rollDaily(s)) void this.saveDaily(client.sessionId, s); // midnight passed while online
-      if (!claimDaily(s, day)) return client.send("dailyResult", { ok: false, day, reason: "locked", ...dailyView(s) });
-      if (!(await this.saveDaily(client.sessionId, s))) {
-        s.claimed = s.claimed.filter((i) => i !== day); // not stored: not claimed
-        return client.send("dailyResult", { ok: false, day, reason: "save", ...dailyView(s) });
+    // Claims today's Daily Reward. The server decides: answers `dailyResult`
+    // { ok, day, dailyAt, dailyStreak, serverTime }; the client only grants the Cash on ok.
+    claimDaily: async (client: Client) => {
+      const s = this.rewards.get(client.sessionId);
+      if (!s) return client.send("dailyResult", { ok: false, reason: "loading" });
+      const before = { dailyAt: s.dailyAt, dailyStreak: s.dailyStreak };
+      const day = claimDaily(s, Date.now());
+      if (day === null) return client.send("dailyResult", { ok: false, reason: "locked", ...this.dailyView(s) });
+      if (!(await this.saveRewards(client.sessionId, s))) {
+        Object.assign(s, before); // not stored: not claimed
+        return client.send("dailyResult", { ok: false, reason: "save", ...this.dailyView(s) });
       }
-      client.send("dailyResult", { ok: true, day, ...dailyView(s) });
+      client.send("dailyResult", { ok: true, day, ...this.dailyView(s) });
     },
-    // The client's countdown reached the next UTC day: unlock it (server clock) and answer `daily`.
-    dailyRefresh: (client: Client) => {
-      const s = this.dailies.get(client.sessionId);
-      if (!s || !this.loaded.has(client.sessionId)) return;
-      if (rollDaily(s)) void this.saveDaily(client.sessionId, s);
-      client.send("daily", dailyView(s));
-    },
-    // Spin wheel: uses one spin and rolls the prize here, so the client can't choose it. Answers
-    // `spinResult` { ok, id (SPIN_WEDGES id), spins, nextAt, serverTime } or { ok: false, reason }.
+    // Free Spin wheel: uses the free spin or a stored one and rolls here, so the client can't choose
+    // the prize. Answers `spinResult` { ok, index, kind, amount, spins, wheelAt, serverTime } or
+    // { ok: false, reason }.
     spin: async (client: Client) => {
-      const s = this.spinStates.get(client.sessionId);
+      const s = this.rewards.get(client.sessionId);
       if (!s) return client.send("spinResult", { ok: false, reason: "loading" });
+      const prize = spinWheel(s, Date.now());
+      if (!prize) return client.send("spinResult", { ok: false, reason: "none", ...this.wheelView(s) });
+      client.send("spinResult", { ok: true, ...prize, ...this.wheelView(s) });
+      await this.saveRewards(client.sessionId, s);
+    },
+    // The client paid Cash for one more spin.
+    buySpin: async (client: Client) => {
+      const s = this.rewards.get(client.sessionId);
+      if (!s) return;
+      addSpin(s);
+      client.send("wheel", this.wheelView(s));
+      await this.saveRewards(client.sessionId, s);
+    },
+    // A new account brings the spins and streak it had in the browser ({ spins, wheelAt, dailyAt,
+    // dailyStreak }), once, and only when the load found no save.
+    adopt: async (client: Client, msg: unknown) => {
+      const s = this.rewards.get(client.sessionId);
+      if (!s || !msg || typeof msg !== "object" || !this.adoptable.delete(client.sessionId)) return;
       const now = Date.now();
-      accrue(s, now);
-      if (s.spins < 1) return client.send("spinResult", { ok: false, reason: "none", ...this.spinView(s, now) });
-      s.spins--;
-      accrue(s, now); // dropping below the cap starts the free-spin clock
-      const wedge = rollWedge();
-      client.send("spinResult", { ok: true, id: wedge.id, ...this.spinView(s, now) });
-      await this.saveSpins(client.sessionId, s);
+      Object.assign(s, wheelFrom(msg, now), readDaily(msg, now));
+      client.send("wheel", this.wheelView(s));
+      client.send("daily", this.dailyView(s));
+      await this.saveRewards(client.sessionId, s);
     },
-    // The sender's race, relayed through the roster so everyone draws them on the distance bar and
-    // podium: { racing, distance (studs this race) }, a few times a second while racing.
-    race: (client: Client, msg: { racing?: unknown; distance?: unknown }) => {
-      const p = this.state.players.get(client.sessionId);
-      if (!p) return;
-      p.racing = msg?.racing === true;
-      const d = msg?.distance;
-      p.distance = p.racing && typeof d === "number" && Number.isFinite(d) ? Math.min(DISTANCE_MAX, Math.max(0, d)) : 0;
+    // LIMITED shop stock over the room (limited.ts), for hosts where only the socket is reachable.
+    limited: async (client: Client) => {
+      try {
+        client.send("limited", { ok: true, items: await limitedItems() });
+      } catch (err) {
+        console.warn("[WorldRoom] limited read failed", err);
+        client.send("limited", { ok: false });
+      }
     },
-    // Presence (presence.ts): the sender's pose ~10x/s, its equipped gear and its Bloxity look,
-    // relayed through the roster so everyone draws them in the world (client remotePlayers.js).
+    claimLimited: async (client: Client, msg: { id?: unknown }) => {
+      const id = typeof msg?.id === "string" ? msg.id : "";
+      try {
+        client.send("limitedResult", { id, ...(await claim(id)) });
+      } catch (err) {
+        console.warn("[WorldRoom] limited claim failed", err);
+        client.send("limitedResult", { id, ok: false, reason: "error" });
+      }
+    },
+    // Presence (presence.ts): the sender's pose ~10x/s, whether it is away in a run and its
+    // Bloxity look, relayed through the roster so everyone draws them in the lobby.
     pose: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
       if (p) applyPose(p, msg);
     },
-    loadout: (client: Client, msg: unknown) => {
+    status: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
-      if (p) applyLoadout(p, msg);
+      if (p) applyStatus(p, msg);
     },
     setAvatar: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
@@ -140,7 +161,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     },
   };
 
-  // Leaderboards (leaderboard.ts): everyone gets the top lists + their own ranks every
+  // Leaderboards (leaderboard.ts): everyone gets the top lists + their own places every
   // LEADERBOARD_EVERY_MS, and once right after their save loads.
   onCreate() {
     this.clock.setInterval(() => {
@@ -148,25 +169,25 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }, LEADERBOARD_EVERY_MS);
   }
 
-  // `leaderboard` { boards: { rebirths|trophies|energy|playtime: [{ name, value }] }, ranks: { stat: n | null } }.
+  // `leaderboard` { boards: { wins|bestRun: [{ name, value }] }, mine: { wins|bestRun: { rank, value } | null } }.
   private async sendLeaderboard(client: Client) {
     const userId = this.userIds.get(client.sessionId) ?? "";
-    const [boards, ranks] = await Promise.all([topBoards(), ranksOf(userId)]);
+    const [boards, mine] = await Promise.all([topBoards(), ranksOf(userId)]);
     if (!this.state.players.has(client.sessionId)) return;
     try {
-      client.send("leaderboard", { boards, ranks });
+      client.send("leaderboard", { boards, mine });
     } catch {
       // Gone meanwhile.
     }
   }
 
-  onJoin(client: Client, options?: { username?: string; userId?: string; pfp?: string; pose?: unknown; loadout?: unknown; avatar?: string }) {
+  onJoin(client: Client, options?: { username?: string; userId?: string; pfp?: string; pose?: unknown; status?: unknown; avatar?: string }) {
     const p = new PlayerState();
     p.username = sanitizeName(options?.username);
     p.pfp = sanitizePfp(options?.pfp);
     // Presence from the join options, so the others draw the newcomer right away.
     applyPose(p, options?.pose);
-    applyLoadout(p, options?.loadout);
+    applyStatus(p, options?.status);
     applyAvatar(p, options);
     this.state.players.set(client.sessionId, p);
     this.setUserId(client, p, typeof options?.userId === "string" ? options.userId : "");
@@ -206,51 +227,40 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.userIds.delete(sessionId);
     this.identified.delete(sessionId);
     this.loaded.delete(sessionId);
-    this.dailies.delete(sessionId);
-    this.spinStates.delete(sessionId);
+    this.rewards.delete(sessionId);
+    this.adoptable.delete(sessionId);
   }
 
-  private spinView(s: SpinState, now: number) {
-    return { spins: s.spins, nextAt: s.nextAt, serverTime: now };
+  private wheelView(s: WheelState) {
+    return { spins: s.spins, wheelAt: s.wheelAt, serverTime: Date.now() };
   }
 
-  // The spin fields go straight to Mongo (saveProgress never carries them).
-  private async saveSpins(sessionId: string, s: SpinState) {
-    const userId = this.userIds.get(sessionId);
-    const players = getPlayers();
-    if (!userId || !players) return;
-    try {
-      await players.updateOne(
-        { _id: userId },
-        { $set: { spins: s.spins, spinAt: s.nextAt, updatedAt: new Date() }, $setOnInsert: { version: 1 } },
-        { upsert: true },
-      );
-    } catch (err) {
-      console.warn("[WorldRoom] saveSpins failed", err);
-    }
+  private dailyView(s: DailyState) {
+    return { dailyAt: s.dailyAt, dailyStreak: s.dailyStreak, serverTime: Date.now() };
   }
 
-  // Stores a session's Daily Reward state. True when stored, or when there is nowhere to store it
-  // (guest / no database: it lives in `dailies` for the session).
-  private async saveDaily(sessionId: string, s: DailyState): Promise<boolean> {
+  // The wheel and daily fields go straight to Mongo (saveProgress never carries them). True when
+  // stored, or when there is nowhere to store them (guest / no database).
+  private async saveRewards(sessionId: string, s: Rewards): Promise<boolean> {
     const userId = this.userIds.get(sessionId);
     const players = getPlayers();
     if (!userId || !players) return true;
+    const { spins, wheelAt, dailyAt, dailyStreak } = s;
     try {
       await players.updateOne(
         { _id: userId },
-        { $set: { ...dailyFields(s), updatedAt: new Date() }, $setOnInsert: { version: 1 } },
+        { $set: { spins, wheelAt, dailyAt, dailyStreak, updatedAt: new Date() }, $setOnInsert: { version: 1 } },
         { upsert: true },
       );
       return true;
     } catch (err) {
-      console.warn("[WorldRoom] saveDaily failed", err);
+      console.warn("[WorldRoom] saveRewards failed", err);
       return false;
     }
   }
 
-  // Client-trusted Bloxity user id (guest ids are dropped, see GUEST_ID_PREFIX). A forged id can
-  // only read/overwrite the SENDER's own save (there is no cross-player read in `saveProgress`).
+  // Client-trusted Bloxity user id (guest ids are dropped, see GUEST_ID_PREFIX). It is NOT
+  // verified: a client that knows another player's id could claim it.
   // Called from both onJoin and `identify`; answers with progress / noProgress / serverError.
   private setUserId(client: Client, p: PlayerState, raw: string) {
     let userId = raw.slice(0, 128);
@@ -261,7 +271,8 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     if (userId === prev && this.identified.has(client.sessionId)) return;
     this.identified.add(client.sessionId);
     this.loaded.delete(client.sessionId); // no writes until the new identity's save is read
-    this.spinStates.delete(client.sessionId); // nor spins
+    this.rewards.delete(client.sessionId); // nor spins or daily claims
+    this.adoptable.delete(client.sessionId);
     p.signedIn = !!userId;
 
     if (userId) {
@@ -310,17 +321,15 @@ export class WorldRoom extends Room<{ state: WorldState }> {
 
     this.loaded.add(client.sessionId);
     const now = Date.now();
-    const spin = spinStateFrom(doc, now);
-    this.spinStates.set(client.sessionId, spin);
-    if (!doc) client.send("noProgress", { serverTime: now });
-    else client.send("progress", { ...(sanitizeProgress(doc) ?? {}), serverTime: now });
-    client.send("spins", this.spinView(spin, now));
-
-    // Daily Reward: today's day unlocks on join (server clock), then the client gets the calendar.
-    const daily = readDaily(doc);
-    this.dailies.set(client.sessionId, daily);
-    if (rollDaily(daily)) await this.saveDaily(client.sessionId, daily);
-    if (this.dailies.get(client.sessionId) === daily) client.send("daily", dailyView(daily));
+    const rewards = { ...wheelFrom(doc, now), ...readDaily(doc, now) };
+    this.rewards.set(client.sessionId, rewards);
+    // `persisted`: this session's progress is stored here (signed in, and there is a database).
+    const persisted = !!userId && !!players;
+    if (persisted && !doc) this.adoptable.add(client.sessionId);
+    if (!doc) client.send("noProgress", { persisted, serverTime: now });
+    else client.send("progress", { ...(sanitizeProgress(doc) ?? {}), persisted, serverTime: now });
+    client.send("wheel", this.wheelView(rewards));
+    client.send("daily", this.dailyView(rewards));
     void this.sendLeaderboard(client);
   }
 }
